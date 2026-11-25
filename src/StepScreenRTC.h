@@ -6,7 +6,9 @@
  * (default 0x68).
  *
  * Call begin() after the display (or any other I2C device) has started
- * Wire. syncFromBuildTimeIfNeeded() sets the clock from __DATE__/__TIME__
+ * Wire. begin() selects the PCF8523 internal 7 pF crystal load (CAP_SEL=0)
+ * for a 7 pF quartz with no external capacitors.
+ * syncFromBuildTimeIfNeeded() sets the clock from __DATE__/__TIME__
  * when the RTC is unset, lost power, or behind the firmware build time.
  *
  *   StepScreenRTC rtc;

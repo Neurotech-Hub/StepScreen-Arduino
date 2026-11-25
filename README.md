@@ -123,7 +123,7 @@ See **IOTest** for automatic output walk, live dashboard, and SD self-test on mo
 
 ### RTC (`StepScreenRTC`)
 
-The Adalogger PCF8523 shares `Wire` with the OLED at `STEPSCREEN_RTC_I2C_ADDR` (default `0x68`). Call `begin()` after the display (or any other code that starts I2C). `syncFromBuildTimeIfNeeded()` sets the clock from the firmware build stamp (`__DATE__` / `__TIME__`) when the RTC is unset, lost power, or behind the compile time.
+The Adalogger PCF8523 shares `Wire` with the OLED at `STEPSCREEN_RTC_I2C_ADDR` (default `0x68`). Call `begin()` after the display (or any other code that starts I2C). `begin()` clears CAP_SEL so the internal oscillator load is **7 pF** (for a 7 pF crystal with no external capacitors). `syncFromBuildTimeIfNeeded()` sets the clock from the firmware build stamp (`__DATE__` / `__TIME__`) when the RTC is unset, lost power, or behind the compile time.
 
 ```cpp
 #include <StepScreenRTC.h>
