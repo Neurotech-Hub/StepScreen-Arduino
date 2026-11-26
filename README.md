@@ -11,7 +11,7 @@ What you get:
 - **Experiment I/O** — sensors, LEDs, external triggers, and microSD logging on a familiar Feather-class footprint
 - **Ready-to-run apps** — example firmware for syringe delivery and treadmill sessions you can deploy or adapt
 
-Open-source firmware and pin maps live below for builders who want to extend or rebrand the platform.
+Open-source firmware and pin maps live below for builders who want to extend or rebrand the platform. Board design files, schematics, and manufacturing data are in the companion hardware repo: [StepScreen-Hardware](https://github.com/neurotech-hub/StepScreen-Hardware).
 
 ## Library structure
 
@@ -33,6 +33,8 @@ StepScreen/
 Sketches still use `#include <StepScreen.h>` — the IDE adds `src/` to the include path automatically.
 
 ## Hardware
+
+PCB, schematics, BOM, and fabrication files: [neurotech-hub/StepScreen-Hardware](https://github.com/neurotech-hub/StepScreen-Hardware).
 
 - **Board**: ATSAMD21G18 @ 48 MHz, 3.3V logic (select "Adafruit Feather M0" in the Arduino IDE)
 - **Display**: 1.3" 128x64 monochrome OLED, SH1106 driver, I2C at `0x3C` on `Wire` (pins 20/21)
