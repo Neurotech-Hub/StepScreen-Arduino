@@ -13,14 +13,16 @@
   Set    -- edit syringe size (10/30/60 mL) or reward_ul with the encoder.
             Center press toggles which field is active. OK = Save writes
             /SYRING.CFG and shows a brief confirmation. Back discards.
-  Dbg    -- motor enabled; encoder jogs the motor in both directions.
-            OK cycles the speed preset (Low -> Med -> Fast).
-            Back returns Home. Shows position, speed, encoder input,
-            and live VL53L4CD distance. USB Serial accepts:
+  Dbg    -- motor enabled at fixed Fast (12000 µsteps/s); encoder jogs.
+            Confirm cycles Retr (→40 mm) / Purg (→150 mm) / Rwd
+            (dispense reward_ul at 1/64). Encoder push is Go (Retr/Purg
+            use temporary 1/32 for ~2× shaft speed; Rwd stays 1/64) or
+            Stop (inverted while moving). Back returns Home.
+            USB Serial:
               Steps <n>   relative microsteps (+/-)
               Move F|B|S  continuous forward / backward / stop
-              Dist <mm> [mm2]  drive until ToF reaches mm (noop if
-                          within 2 mm of current, or ToF missing).
+              Dist <mm> [mm2]  drive until ToF reaches mm (40..150;
+                          noop if within 2 mm or ToF missing).
                           Optional second mm loops A↔B until stop.
   Run    -- waits for a rising edge on PIN_AUX_IN (HW pull-down; idle LOW)
             from Bpod (~50 ms pulse). Edge-only: a stuck-HIGH line does not
@@ -45,13 +47,14 @@
   after a ~1 s probe. Requires stm32duino VL53L4CD when used.
 
   Board: Adafruit Feather M0 Adalogger (or compatible).
+  Status LEDs: green/red boot dance at startup; green stays lit while the
+  motor is moving (any screen).
 
   Motor: Stepperonline 17HE08-1004S. Coil wires to the driver:
     Red = B2, Blue = A2, Green = B1, Black = A1.
 
-  Speed presets (µsteps/s) are raised above the library defaults so Run and
-  Dbg feel usable at STEPSCREEN_MOTOR_MICROSTEPS. OK on Dbg still
-  cycles Low -> Med -> Fast.
+  Speed: Run/Dbg use Fast at STEPSCREEN_SPEED_FAST_SPS (12000). Dbg no
+  longer cycles presets. ToF travel window is TOF_MIN_MM..TOF_MAX_MM.
 
   Config (/SYRING.CFG on microSD), created with defaults if missing:
     syringe_ml=<10|30|60>
@@ -112,6 +115,7 @@ StepScreenStepper stepper;
 #define MOTOR_READY_POLL_MS 1000
 #define DBG_DIST_TOL_MM 2
 #define DBG_CONT_TARGET_STEPS 100000L
+#define DBG_GO_MICROSTEPS 32 // Retr/Purg only; all other motion stays 1/64
 #define RX_BUF_SIZE 32
 
 bool motorReady = false;
@@ -138,7 +142,8 @@ uint16_t auxFireCount = 0;
 #define TOF_POLL_MS 50
 #define TOF_TIMING_BUDGET_MS 200
 #define TOF_INTERMEASUREMENT_MS 0 // 0 = back-to-back
-#define TOF_OUT_OF_RANGE_MM 1300  // VL53L4CD rated max
+#define TOF_MIN_MM 40             // Retr / Dist lower bound
+#define TOF_MAX_MM 150            // Purg / Dist upper bound
 #define TOF_I2C_PROBE_TIMEOUT_MS 50
 #define TOF_REPROBE_MS 1000
 #define TOF_I2C_FAIL_LIMIT 3
@@ -205,6 +210,15 @@ uint16_t dbgDistTargetMm = 0;
 uint16_t dbgDistAMm = 0;
 uint16_t dbgDistBMm = 0;
 int8_t dbgDistDir = 0; // sign of travel toward current Dist target
+enum DbgGoMode : uint8_t
+{
+  DBG_GO_RETR = 0, // ToF → TOF_MIN_MM at 1/32
+  DBG_GO_PURG = 1, // ToF → TOF_MAX_MM at 1/32
+  DBG_GO_RWD = 2,  // reward_ul dispense at 1/64
+};
+
+DbgGoMode dbgGoMode = DBG_GO_RETR;
+bool dbgGoMicrostepsActive = false; // true while Retr/Purg run at 1/32
 
 // ISR step generation (Truss-style). Position/target are volatile; the
 // main loop only changes the commanded rate — TC3 keeps pulsing.
@@ -333,9 +347,17 @@ void serviceMotor();
 void dbgClearSerialMotion();
 void dbgEnsureMotorLive();
 void dbgSetContinuous(int8_t dir);
+void dbgAimDistTarget(uint16_t mm);
 void dbgServiceSerialMotion();
 void printDbgSerialHelp();
 void handleDbgSerialCommand();
+bool dbgMotionBusy();
+bool dbgStartGoToTarget(uint16_t mm, const __FlashStringHelper *source,
+                        bool useGoMicrosteps = false);
+bool dbgStartRewardDispense();
+void dbgStopMotion();
+void dbgRestoreDefaultMicrosteps();
+const char *dbgGoModeLabel();
 
 uint8_t syringeMl() { return SYRINGE_ML_OPTIONS[syringeMlIndex]; }
 
@@ -822,6 +844,8 @@ void enterAdjust()
   currentScreen = SCREEN_ADJUST;
   lastEncoderDelta = 0;
   dbgClearSerialMotion();
+  dbgGoMode = DBG_GO_RETR;
+  stepper.setSpeedPreset(STEPSCREEN_SPEED_FAST);
   rxLen = 0;
   while (Serial.available())
   {
@@ -997,8 +1021,155 @@ void printDbgSerialHelp()
   Serial.println(F("  Move F|B|S  forward / backward / stop"));
   Serial.println(F("  Dist <mm>       drive until ToF reaches mm"));
   Serial.println(F("  Dist <mm> <mm2> loop between those ToF distances"));
-  Serial.println(F("             (noop if within 2mm or no ToF)"));
-  Serial.println(F("encoder jogs; OK cycles speed"));
+  Serial.print(F("             (window "));
+  Serial.print(TOF_MIN_MM);
+  Serial.print(F(".."));
+  Serial.print(TOF_MAX_MM);
+  Serial.println(F(" mm; noop if within 2mm or no ToF)"));
+  Serial.println(F("UI: Confirm=Retr/Purg/Rwd, Push=Go/Stop; encoder jogs"));
+}
+
+bool dbgMotionBusy()
+{
+  return dbgDistActive || dbgRunDir != 0 || motorIsRunning();
+}
+
+const char *dbgGoModeLabel()
+{
+  switch (dbgGoMode)
+  {
+  case DBG_GO_PURG:
+    return "Purg";
+  case DBG_GO_RWD:
+    return "Rwd";
+  case DBG_GO_RETR:
+  default:
+    return "Retr";
+  }
+}
+
+uint16_t dbgGoTargetMm()
+{
+  return (dbgGoMode == DBG_GO_PURG) ? (uint16_t)TOF_MAX_MM
+                                    : (uint16_t)TOF_MIN_MM;
+}
+
+bool dbgStartRewardDispense()
+{
+  if (!motorReady)
+  {
+    Serial.println(F("[Dbg] motor not ready"));
+    return false;
+  }
+  const int32_t steps = rewardSteps();
+  if (steps == 0)
+  {
+    Serial.println(F("[Dbg] Rwd skip 0 steps"));
+    return false;
+  }
+  if (motorIsRunning())
+  {
+    Serial.println(F("[Dbg] Rwd busy"));
+    return false;
+  }
+
+  motorStopHard();
+  dbgClearSerialMotion(); // ensures 1/64 for reward volume
+  dbgEnsureMotorLive();
+  motorMoveRelative(steps);
+  Serial.print(F("[Dbg] Rwd "));
+  Serial.print(rewardUl);
+  Serial.print(F(" uL -> "));
+  Serial.print(steps);
+  Serial.println(F(" steps (1/64)"));
+  return true;
+}
+
+void dbgRestoreDefaultMicrosteps()
+{
+  if (!dbgGoMicrostepsActive)
+  {
+    return;
+  }
+  if (motorReady && !tmc.configureForStepDir(STEPSCREEN_MOTOR_MICROSTEPS))
+  {
+    Serial.println(F("[Dbg] restore 1/64 microsteps failed"));
+  }
+  else if (motorReady)
+  {
+    Serial.println(F("[Dbg] microsteps 1/64"));
+  }
+  dbgGoMicrostepsActive = false;
+}
+
+void dbgStopMotion()
+{
+  motorStopHard();
+  dbgClearSerialMotion();
+}
+
+bool dbgStartGoToTarget(uint16_t mm, const __FlashStringHelper *source,
+                        bool useGoMicrosteps)
+{
+  if (!tofOk || !lastRangeValid)
+  {
+    Serial.print(F("[Dbg] "));
+    Serial.print(source);
+    Serial.println(F(" ignored — ToF not available"));
+    return false;
+  }
+  if (!motorReady)
+  {
+    Serial.println(F("[Dbg] motor not ready"));
+    return false;
+  }
+  if (mm < TOF_MIN_MM || mm > TOF_MAX_MM)
+  {
+    Serial.println(F("[Dbg] target outside ToF window"));
+    return false;
+  }
+  if (dbgDistNear(mm))
+  {
+    Serial.print(F("[Dbg] "));
+    Serial.print(source);
+    Serial.print(F(" ignored — within "));
+    Serial.print(DBG_DIST_TOL_MM);
+    Serial.print(F(" mm (ToF="));
+    Serial.print(lastRangeMm);
+    Serial.println(F(")"));
+    return false;
+  }
+
+  // Retr/Purg only: 1/32 ≈ 2× shaft speed at the same pulse rate.
+  // Jog / Steps / Move / Dist stay on STEPSCREEN_MOTOR_MICROSTEPS.
+  motorStopHard();
+  dbgClearSerialMotion();
+  if (useGoMicrosteps)
+  {
+    if (!tmc.configureForStepDir(DBG_GO_MICROSTEPS))
+    {
+      Serial.println(F("[Dbg] 1/32 microsteps failed — abort Go"));
+      dbgRestoreDefaultMicrosteps();
+      return false;
+    }
+    dbgGoMicrostepsActive = true;
+    Serial.println(F("[Dbg] microsteps 1/32 (Retr/Purg)"));
+  }
+  else
+  {
+    dbgRestoreDefaultMicrosteps();
+  }
+
+  dbgDistLoop = false;
+  dbgAimDistTarget(mm);
+  Serial.print(F("[Dbg] "));
+  Serial.print(source);
+  Serial.print(F(" -> "));
+  Serial.print(mm);
+  Serial.print(F(" mm (from "));
+  Serial.print(lastRangeMm);
+  Serial.println(F(")"));
+  return true;
 }
 
 void dbgClearSerialMotion()
@@ -1007,6 +1178,7 @@ void dbgClearSerialMotion()
   dbgDistActive = false;
   dbgDistLoop = false;
   dbgDistDir = 0;
+  dbgRestoreDefaultMicrosteps();
 }
 
 bool dbgDistNear(uint16_t mm)
@@ -1188,10 +1360,12 @@ void handleDbgSerialCommand()
       }
       char *end = nullptr;
       const long mm = strtol(p, &end, 10);
-      if (end == p || mm < 0 || mm > TOF_OUT_OF_RANGE_MM)
+      if (end == p || mm < TOF_MIN_MM || mm > TOF_MAX_MM)
       {
-        Serial.print(F("error: Dist <mm> [mm2] (0.."));
-        Serial.print(TOF_OUT_OF_RANGE_MM);
+        Serial.print(F("error: Dist <mm> [mm2] ("));
+        Serial.print(TOF_MIN_MM);
+        Serial.print(F(".."));
+        Serial.print(TOF_MAX_MM);
         Serial.println(F(")"));
         continue;
       }
@@ -1205,29 +1379,31 @@ void handleDbgSerialCommand()
       {
         char *end2 = nullptr;
         mm2 = strtol(end, &end2, 10);
-        if (end2 == end || *end2 != '\0' || mm2 < 0 ||
-            mm2 > TOF_OUT_OF_RANGE_MM)
+        if (end2 == end || *end2 != '\0' || mm2 < TOF_MIN_MM ||
+            mm2 > TOF_MAX_MM)
         {
-          Serial.print(F("error: Dist <mm> [mm2] (0.."));
-          Serial.print(TOF_OUT_OF_RANGE_MM);
+          Serial.print(F("error: Dist <mm> [mm2] ("));
+          Serial.print(TOF_MIN_MM);
+          Serial.print(F(".."));
+          Serial.print(TOF_MAX_MM);
           Serial.println(F(")"));
           continue;
         }
         loop = true;
       }
-      if (!tofOk || !lastRangeValid)
-      {
-        Serial.println(F("[Dbg] Dist ignored — ToF not available"));
-        continue;
-      }
-      if (!motorReady)
-      {
-        Serial.println(F("[Dbg] motor not ready"));
-        continue;
-      }
 
       if (loop)
       {
+        if (!tofOk || !lastRangeValid)
+        {
+          Serial.println(F("[Dbg] Dist ignored — ToF not available"));
+          continue;
+        }
+        if (!motorReady)
+        {
+          Serial.println(F("[Dbg] motor not ready"));
+          continue;
+        }
         const int16_t span = (int16_t)mm - (int16_t)mm2;
         if (span <= DBG_DIST_TOL_MM && span >= -DBG_DIST_TOL_MM)
         {
@@ -1253,22 +1429,7 @@ void handleDbgSerialCommand()
         continue;
       }
 
-      if (dbgDistNear((uint16_t)mm))
-      {
-        Serial.print(F("[Dbg] Dist ignored — within "));
-        Serial.print(DBG_DIST_TOL_MM);
-        Serial.print(F(" mm (ToF="));
-        Serial.print(lastRangeMm);
-        Serial.println(F(")"));
-        continue;
-      }
-      dbgDistLoop = false;
-      dbgAimDistTarget((uint16_t)mm);
-      Serial.print(F("[Dbg] Dist "));
-      Serial.print(dbgDistTargetMm);
-      Serial.print(F(" mm (from "));
-      Serial.print(lastRangeMm);
-      Serial.println(F(")"));
+      dbgStartGoToTarget((uint16_t)mm, F("Dist"));
       continue;
     }
 
@@ -1406,19 +1567,38 @@ void handleAdjust(uint8_t ev, int32_t enc)
     enterHome();
     return;
   }
+  if (ev & STEPSCREEN_EVT_PUSH)
+  {
+    if (dbgMotionBusy())
+    {
+      dbgStopMotion();
+      Serial.println(F("[Dbg] Stop"));
+    }
+    else if (dbgGoMode == DBG_GO_RWD)
+    {
+      dbgStartRewardDispense();
+    }
+    else
+    {
+      dbgStartGoToTarget(dbgGoTargetMm(),
+                         dbgGoMode == DBG_GO_PURG ? F("Purg") : F("Retr"),
+                         /*useGoMicrosteps=*/true);
+    }
+  }
   if (ev & STEPSCREEN_EVT_CONFIRM)
   {
-    stepper.nextSpeedPreset();
-    Serial.print(F("speed: "));
-    Serial.println(stepper.speedPresetName());
+    dbgGoMode = (DbgGoMode)(((uint8_t)dbgGoMode + 1) % 3);
+    Serial.print(F("[Dbg] mode "));
+    Serial.println(dbgGoModeLabel());
   }
   if (enc != 0 && motorReady)
   {
     // Encoder jog cancels continuous / Dist closed-loop.
+    // Invert knob sense on Dbg only (positive detents → negative steps).
     dbgClearSerialMotion();
-    lastEncoderDelta = enc;
+    lastEncoderDelta = -enc;
     dbgEnsureMotorLive();
-    motorMoveRelative(enc * JOG_STEPS_PER_DETENT);
+    motorMoveRelative(lastEncoderDelta * JOG_STEPS_PER_DETENT);
   }
   handleDbgSerialCommand();
 }
@@ -1584,8 +1764,47 @@ void pollTof()
   lastRangeMm = result.distance_mm;
   // Status 0 is "range valid". Status 2 is signal-fail (no return);
   // the distance register is then 0 and must not be shown as a range.
-  lastRangeValid = (result.range_status == 0 && result.distance_mm > 0 &&
-                    result.distance_mm <= TOF_OUT_OF_RANGE_MM);
+  // Allow a little margin past TOF_MAX_MM so Dist/Retr/Purg can finish
+  // on a slight overshoot without aborting as "ToF lost".
+  lastRangeValid =
+      (result.range_status == 0 && result.distance_mm > 0 &&
+       result.distance_mm <= (uint16_t)(TOF_MAX_MM + 20));
+}
+
+// --- Status LEDs (PIN_LED_GREEN / PIN_LED_RED) ---
+
+void initStatusLeds()
+{
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_LED_RED, OUTPUT);
+  digitalWrite(PIN_LED_GREEN, LOW);
+  digitalWrite(PIN_LED_RED, LOW);
+}
+
+void playBootLedDance()
+{
+  initStatusLeds();
+  for (uint8_t i = 0; i < 3; i++)
+  {
+    digitalWrite(PIN_LED_GREEN, HIGH);
+    delay(70);
+    digitalWrite(PIN_LED_GREEN, LOW);
+    digitalWrite(PIN_LED_RED, HIGH);
+    delay(70);
+    digitalWrite(PIN_LED_RED, LOW);
+    delay(50);
+  }
+  digitalWrite(PIN_LED_GREEN, HIGH);
+  digitalWrite(PIN_LED_RED, HIGH);
+  delay(100);
+  digitalWrite(PIN_LED_GREEN, LOW);
+  digitalWrite(PIN_LED_RED, LOW);
+}
+
+void updateStatusLeds()
+{
+  // Green = motion in progress (Dbg jog/Go, Run dispense, serial Steps, …).
+  digitalWrite(PIN_LED_GREEN, dbgMotionBusy() ? HIGH : LOW);
 }
 
 // --- Drawing ---
@@ -1705,17 +1924,30 @@ void drawSet(StepScreenDisplay &d)
 void drawAdjust(StepScreenDisplay &d)
 {
   d.drawInfoBar("Dbg");
-  const StepScreenActionLabels labels = {"Back", nullptr, "Spd"};
-  d.drawActionColumn(labels, nav.readBack(), false, nav.readConfirm());
+  const bool moving = dbgMotionBusy();
+  const StepScreenActionLabels labels = {"Back", moving ? "Stop" : "Go",
+                                         dbgGoModeLabel()};
+  // Keep Stop inverted the whole time a move is active so it reads as
+  // the abort affordance (held-press still OR'd in for live feedback).
+  d.drawActionColumn(labels, nav.readBack(), moving || nav.readPush(),
+                     nav.readConfirm());
 
   d.setCursor(STEPSCREEN_CONTENT_X, STEPSCREEN_CONTENT_Y + 4);
   d.print("Pos: ");
   d.println(motorCurrentPosition());
-  d.print("Spd: ");
-  d.print(stepper.speedPresetName());
-  d.print(" ");
-  d.print((int32_t)stepper.speedPresetSps());
-  d.println("/s");
+  if (dbgGoMode == DBG_GO_RWD)
+  {
+    d.print("Rwd ");
+    d.print(rewardUl);
+    d.println(" uL");
+  }
+  else
+  {
+    d.print(dbgGoModeLabel());
+    d.print(" ");
+    d.print(dbgGoTargetMm());
+    d.println(" mm");
+  }
   d.print("Enc: ");
   d.println(lastEncoderDelta);
   drawDistance(d);
@@ -1862,8 +2094,10 @@ void setup()
   STEPSCREEN_ATTACH_ENCODER_ISRS();
   // --- END STEPSCREEN ENCODER ISR SETUP ---
 
+  playBootLedDance();
+
   StepScreenSplashConfig splash;
-  splash.title = "Syringe Pump v1.1";
+  splash.title = "Syringe Pump v1.2";
   StepScreenSplash::play(screen.display(), splash, &screen.input());
 
   enterHome();
@@ -1896,4 +2130,5 @@ void loop()
   }
 
   drawScreen();
+  updateStatusLeds();
 }

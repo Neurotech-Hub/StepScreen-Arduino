@@ -6,7 +6,7 @@ Four-screen pump UI on Feather M0 Adalogger + StepScreen (OLED, encoder, TMC2209
 |--------|------|
 | **Home** | Motor off; shows `syringe_ml` + `reward_ul` + ToF; **Set** / **Dbg** / **Run** (or **XXX** if no 12V). Polls TMC ~1 Hz for VM (`GSTAT.uv_cp`); shows **No 12V** when absent |
 | **Set** | Encoder edits active field; center toggles mL ↔ µL; **Save** writes `/SYRING.CFG` (brief confirmation); **Back** discards |
-| **Dbg** | Jog motor; OK cycles Low/Med/Fast SPS; shows **No 12V** when VM absent |
+| **Dbg** | Jog at fixed 12000 sps (1/64); Confirm cycles **Retr**/ **Purg**/ **Rwd** (→40 mm / →150 mm / dispense `reward_ul`); Retr/Purg Go use temporary **1/32**; Rwd stays **1/64**; **Go**/**Stop** on encoder push; shows **No 12V** when VM absent |
 | **Run** | Rising edge on `PIN_AUX_IN` (A5, HW pull-down) dispenses `reward_ul`; USB Serial steps still work |
 
 USB Serial (115200): send a signed microstep count + newline (e.g. `25600`) while on Run. AUX trigger is edge-only (debounced rise); a stuck-HIGH line does not repeat until it returns LOW.
@@ -22,9 +22,9 @@ reward_ul=10
 
 Allowed `syringe_ml`: 10, 30, 60. At **1/64** microsteps: 10 mL → 36.5 steps/µL, 30 → 17, 60 → 9.5. `rewardSteps = round(reward_ul * steps_per_ul)`.
 
-## ToF safety (todo)
+## ToF window
 
-VL53L4CD is optional today (probe-skip if absent; Home shows distance only). **Travel/endstop safety from ToF is not implemented yet** — dispense does not stop or refuse motion based on range. Still to do: define safe distance thresholds and gate or abort Run/Dbg moves when the plunger/travel is out of bounds.
+Dbg treats **40–150 mm** as the valid travel window (`TOF_MIN_MM` / `TOF_MAX_MM`). Retr moves to 40 mm, Purg to 150 mm; serial `Dist` targets must be inside that band. Run dispense still does not yet gate on ToF (endstop safety todo).
 
 ---
 

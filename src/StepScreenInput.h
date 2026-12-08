@@ -38,13 +38,17 @@ public:
              uint8_t btnConfirm = PIN_BTN_CONFIRM,
              uint8_t btnPush = PIN_BTN_PUSH);
 
-  // Debounced button state: true while held down
-  bool readBack() { return readButton(_back); }
-  bool readConfirm() { return readButton(_confirm); }
-  bool readPush() { return readButton(_push); }
+  // Debounced button state: true while held down. Does NOT advance
+  // debounce — call pollButtons() (or pollNavEvents()) first. Reading
+  // here used to call updateButton(), which could latch a press edge
+  // during draw and permanently drop the event for navigation.
+  bool readBack() const { return _back.stable; }
+  bool readConfirm() const { return _confirm.stable; }
+  bool readPush() const { return _push.stable; }
 
   // Edge-detected press events since the last call, as a bitmask of
-  // STEPSCREEN_EVT_* values. Call once per loop() iteration.
+  // STEPSCREEN_EVT_* values. Call once per loop() iteration — this is
+  // the only path that updates debounce / stable state.
   uint8_t pollButtons();
 
   // Encoder detents since the last call (positive = one direction,
@@ -68,10 +72,6 @@ private:
 
   void initButton(Button &b, uint8_t pin);
   bool updateButton(Button &b); // returns true when stable state changes
-  bool readButton(Button &b) {
-    updateButton(b);
-    return b.stable;
-  }
 
   Button _back, _confirm, _push;
   int32_t _lastReadDetents = 0;

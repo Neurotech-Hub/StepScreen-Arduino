@@ -53,10 +53,11 @@ public:
   // Encoder detents since the last call. Flushed by enterScreen().
   int32_t consumeEncoderDelta();
 
-  // Debounced level state, for UI highlights only (not navigation)
-  bool readBack() { return _input->readBack(); }
-  bool readPush() { return _input->readPush(); }
-  bool readConfirm() { return _input->readConfirm(); }
+  // Debounced level state, for UI highlights only (not navigation).
+  // Safe after pollNavEvents(); does not advance debounce itself.
+  bool readBack() const { return _input->readBack(); }
+  bool readPush() const { return _input->readPush(); }
+  bool readConfirm() const { return _input->readConfirm(); }
 
 private:
   bool anyButtonHeld();
