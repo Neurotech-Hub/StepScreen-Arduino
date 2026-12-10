@@ -25,11 +25,11 @@ USB Serial (115200): send a signed microstep count + newline (e.g. `25600`) whil
 Created on first SD mount if missing. Example:
 
 ```
-syringe_ml=30
+syringe_ml=50
 reward_ul=10
 ```
 
-Allowed `syringe_ml`: 10, 30, 60. At **1/64** microsteps: 10 mL → 36.5 steps/µL, 30 → 17, 60 → 9.5. `rewardSteps = round(reward_ul * steps_per_ul)`.
+Only `syringe_ml=50` is supported: a 50 mL glass syringe (Gufastoe GF24112007, 28.77 mm ID) on a T5x2 lead screw. At **1/64** microsteps it is calibrated to **~10.62 steps/µL** (measured: 48 µsteps → 4.52 µL), i.e. ~0.094 µL per microstep and ~6.0 µL per full step. `rewardSteps = round(reward_ul * steps_per_ul)`. An older config with another `syringe_ml` value loads as 50 mL; press **Save** on Set to rewrite the file.
 
 ## ToF window
 

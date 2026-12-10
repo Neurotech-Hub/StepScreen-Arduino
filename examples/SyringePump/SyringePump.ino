@@ -10,7 +10,7 @@
             Shows syringe_ml, reward_ul, and live VL53L4CD distance (mm).
             Polls TMC ~1 Hz for VM (GSTAT.uv_cp); without 12V shows
             "No 12V" and Confirm reads "XXX" instead of "Run".
-  Set    -- edit syringe size (10/30/60 mL) or reward_ul with the encoder.
+  Set    -- edit syringe size (50 mL only) or reward_ul with the encoder.
             Center press toggles which field is active. OK = Save writes
             /SYRING.CFG and shows a brief confirmation. Back discards.
   Dbg    -- motor enabled at fixed Fast (12000 µsteps/s); encoder jogs.
@@ -64,9 +64,10 @@
   longer cycles presets. ToF travel window is TOF_MIN_MM..TOF_MAX_MM.
 
   Config (/SYRING.CFG on microSD), created with defaults if missing:
-    syringe_ml=<10|30|60>
+    syringe_ml=50
     reward_ul=<integer>
-  At 1/64 microsteps: 10 mL → 36.5 steps/µL, 30 mL → 17, 60 mL → 9.5.
+  Only the 50 mL glass syringe (GF24112007, 28.77 mm ID) is supported.
+  At 1/64 microsteps: ~10.62 steps/µL (measured: 48 µsteps → 4.52 µL).
 */
 
 // Match the µL calibration table (library default is 128).
@@ -219,14 +220,16 @@ enum SetField : uint8_t
 };
 
 // Syringe size options (mL) and steps per µL at 1/64 microsteps.
-static const uint8_t SYRINGE_ML_OPTIONS[] = {10, 30, 60};
-static const float SYRINGE_STEPS_PER_UL[] = {36.5f, 17.0f, 9.5f};
+// 50 mL glass (Gufastoe GF24112007, 28.77 mm ID) on a T5x2 lead screw:
+// measured 48 µsteps → 4.52 µL delivered, so 48 / 4.52 ≈ 10.62 steps/µL.
+static const uint8_t SYRINGE_ML_OPTIONS[] = {50};
+static const float SYRINGE_STEPS_PER_UL[] = {48.0f / 4.52f};
 static const uint8_t SYRINGE_ML_COUNT =
     sizeof(SYRINGE_ML_OPTIONS) / sizeof(SYRINGE_ML_OPTIONS[0]);
 
-uint8_t syringeMlIndex = 1; // default 30 mL
+uint8_t syringeMlIndex = 0; // default 50 mL
 uint16_t rewardUl = REWARD_UL_DEFAULT;
-uint8_t setDraftMlIndex = 1;
+uint8_t setDraftMlIndex = 0;
 uint16_t setDraftRewardUl = REWARD_UL_DEFAULT;
 SetField setField = SET_FIELD_ML;
 
@@ -559,7 +562,7 @@ void ensureSyringeConfig() {
     return;
   }
   Serial.println(F("[Cfg] creating defaults"));
-  syringeMlIndex = 1;
+  syringeMlIndex = 0;
   rewardUl = REWARD_UL_DEFAULT;
   saveSyringeConfig();
 }
