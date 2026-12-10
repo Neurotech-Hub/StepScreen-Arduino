@@ -28,7 +28,14 @@
             from Bpod (~50 ms pulse). Edge-only: a stuck-HIGH line does not
             re-fire until it returns LOW. Dispenses reward_ul via the 1/64
             µL→steps map. USB Serial still accepts signed steps + newline.
+            Driver stays energized (holding) for the whole Run session.
             Back returns Home (stops any move).
+
+  Reward moves (Run and Dbg Rwd) run at one constant rate (REWARD_SPS,
+  no ramp) and defer ToF/OLED I2C, SD, and TMC polling until the move
+  completes. Driver: StealthChop (quiet), 600 mA while stepping, ramping
+  to 30% hold current ~0.5 s after the motor stops.
+  Encoder jog is ignored briefly after a push and during Go moves.
 
   Navigation debouncing (StepScreenNav): button edges are discarded for
   250 ms after each screen change, and a press is only accepted after
@@ -80,6 +87,31 @@
 #ifndef STEPSCREEN_STEPPER_ACCEL
 #define STEPSCREEN_STEPPER_ACCEL 15000.0f
 #endif
+// 17HE08-1004S is rated 1.0 A; 600 mA is quiet enough for chamber use
+// while still stiff on a lead-screw pump.
+#ifndef STEPSCREEN_TMC2209_RUN_CURRENT_MA
+#define STEPSCREEN_TMC2209_RUN_CURRENT_MA 600
+#endif
+// Standstill current as a fraction of run current. Heat scales with I^2,
+// so 0.3 is ~1/10 the standstill dissipation; the lead screw carries the
+// back-pressure. Raise toward 0.5 if the plunger creeps while idle.
+#ifndef STEPSCREEN_TMC2209_HOLD_MULT
+#define STEPSCREEN_TMC2209_HOLD_MULT 0.3f
+#endif
+// TPOWERDOWN units are ~21.8 ms (2^18 clocks @ 12 MHz), counted after the
+// driver's own ~87 ms standstill detect: 20 → ~0.5 s at full current.
+#ifndef STEPSCREEN_TMC2209_TPOWERDOWN
+#define STEPSCREEN_TMC2209_TPOWERDOWN 20
+#endif
+// Per-current-step delay (x ~21.8 ms) for a gradual run→hold ramp.
+#ifndef STEPSCREEN_TMC2209_IHOLDDELAY
+#define STEPSCREEN_TMC2209_IHOLDDELAY 4
+#endif
+// 0 = StealthChop (quiet; preferred in behavior chambers). 1 = SpreadCycle
+// (louder chopper whine ~20–40 kHz, more torque under load).
+#ifndef STEPSCREEN_TMC2209_SPREADCYCLE
+#define STEPSCREEN_TMC2209_SPREADCYCLE 0
+#endif
 
 #include <StepScreen.h>
 #include <StepScreenNav.h>
@@ -117,6 +149,17 @@ StepScreenStepper stepper;
 #define DBG_CONT_TARGET_STEPS 100000L
 #define DBG_GO_MICROSTEPS 32 // Retr/Purg only; all other motion stays 1/64
 #define RX_BUF_SIZE 32
+// Reward dispense: fixed pulse rate, no accel ramp. Must stay above
+// ~367 sps (TC3 16-bit period limit at 24 MHz).
+#ifndef REWARD_SPS
+#define REWARD_SPS 2000.0f
+#endif
+#define DBG_JOG_LOCKOUT_MS 150 // ignore knob ticks right after a push
+// Forward take-up after Retr to remove drive slack before the next reward
+// (0 = off). Positive steps are the dispense direction.
+#ifndef PRELOAD_STEPS
+#define PRELOAD_STEPS 0
+#endif
 
 bool motorReady = false;
 bool motorConfigured = false;
@@ -230,6 +273,11 @@ volatile uint32_t stepPeriodTicks = 0;
 float targetSpsCmd = 0.0f;
 float currentSps = 0.0f;
 uint32_t lastRampMs = 0;
+// Constant-rate reward move in progress: no ramp, and loop() defers
+// I2C/OLED/ToF/SD work until it finishes.
+volatile bool motorExactActive = false;
+uint32_t dbgJogLockUntilMs = 0;
+bool dbgPreloadAfterGo = false; // Retr in progress: preload when it lands
 
 #if defined(ARDUINO_ARCH_SAMD)
 #define MOTOR_GCLK_HZ 48000000UL
@@ -328,7 +376,14 @@ void TC3_Handler()
   {
     return;
   }
-  if (motorPosition == motorTarget)
+  const int32_t remaining = motorTarget - motorPosition;
+  if (remaining == 0)
+  {
+    return;
+  }
+  // Never step away from the target: if DIR has not been flipped yet
+  // (e.g. target reversed mid-move), hold until serviceMotor resets DIR.
+  if ((remaining > 0) != (motorDirSign > 0))
   {
     return;
   }
@@ -343,7 +398,9 @@ void motorStopHard();
 bool motorIsRunning();
 int32_t motorCurrentPosition();
 void motorMoveRelative(int32_t steps);
+bool motorMoveExact(int32_t steps, float sps);
 void serviceMotor();
+bool configureDriver(uint16_t microsteps);
 void dbgClearSerialMotion();
 void dbgEnsureMotorLive();
 void dbgSetContinuous(int8_t dir);
@@ -521,6 +578,26 @@ void pollSd() {
   }
 }
 
+// Library step/dir setup plus precision settings: full run current while
+// stepping, then a delayed, gradual drop to a reduced hold current (rotor
+// keeps its microstep position, just with less torque) for long-deployment
+// thermals. StealthChop by default (quiet); set
+// STEPSCREEN_TMC2209_SPREADCYCLE 1 if Retr/Purg stall under load.
+bool configureDriver(uint16_t microsteps)
+{
+  if (!tmc.configureForStepDir(microsteps, STEPSCREEN_TMC2209_RUN_CURRENT_MA))
+  {
+    return false;
+  }
+  TMC2209Stepper &drv = tmc.driver();
+  drv.rms_current(STEPSCREEN_TMC2209_RUN_CURRENT_MA,
+                  STEPSCREEN_TMC2209_HOLD_MULT);
+  drv.iholddelay(STEPSCREEN_TMC2209_IHOLDDELAY);
+  drv.TPOWERDOWN(STEPSCREEN_TMC2209_TPOWERDOWN);
+  drv.en_spreadCycle(STEPSCREEN_TMC2209_SPREADCYCLE != 0);
+  return true;
+}
+
 // Re-check TMC UART + motor supply (GSTAT.uv_cp). Lets Home recover when
 // the user plugs in 12V after booting from USB alone.
 void refreshMotorReady() {
@@ -556,7 +633,7 @@ void refreshMotorReady() {
   }
 
   if (!motorConfigured) {
-    if (!tmc.configureForStepDir()) {
+    if (!configureDriver(STEPSCREEN_MOTOR_MICROSTEPS)) {
       motorReady = false;
       if (prev) {
         Serial.println(F("[TMC] configure failed"));
@@ -669,7 +746,8 @@ bool motorIsRunning()
   const int32_t pos = motorPosition;
   const int32_t tgt = motorTarget;
   interrupts();
-  return pos != tgt || currentSps != 0.0f || targetSpsCmd != 0.0f;
+  return motorExactActive || pos != tgt || currentSps != 0.0f ||
+         targetSpsCmd != 0.0f;
 }
 
 int32_t motorCurrentPosition()
@@ -682,12 +760,14 @@ int32_t motorCurrentPosition()
 
 void motorStopHard()
 {
+  motorExactActive = false;
   targetSpsCmd = 0.0f;
   currentSps = 0.0f;
   noInterrupts();
   motorTarget = motorPosition;
   interrupts();
   applyStepRate(0.0f, true);
+  lastRampMs = millis();
 }
 
 void motorMoveRelative(int32_t steps)
@@ -696,9 +776,60 @@ void motorMoveRelative(int32_t steps)
   {
     return;
   }
+  if (currentSps == 0.0f)
+  {
+    // Starting from rest: ramp from now, not from the last move's clock.
+    lastRampMs = millis();
+  }
   noInterrupts();
   motorTarget += steps;
   interrupts();
+}
+
+// Reward-grade move: one fixed pulse rate from start to finish, no
+// trapezoid. DIR is settled before the first STEP and never changes
+// mid-move; the ISR stops exactly on the target.
+bool motorMoveExact(int32_t steps, float sps)
+{
+  if (steps == 0 || !motorReady)
+  {
+    return false;
+  }
+  motorStopHard();
+  stepper.enable();
+  setMotorTickActive(true);
+
+  const int8_t dir = (steps > 0) ? 1 : -1;
+  const float absSps = fabsf(sps);
+  motorDirSign = dir;
+#if defined(ARDUINO_ARCH_SAMD)
+  digitalWrite(PIN_MOTOR_DIR, dir > 0 ? HIGH : LOW);
+  delayMicroseconds(5); // DIR setup before first STEP
+#endif
+
+  noInterrupts();
+  motorTarget = motorPosition + steps;
+  interrupts();
+
+  currentSps = (float)dir * absSps;
+  targetSpsCmd = currentSps;
+  motorExactActive = true;
+
+#if defined(ARDUINO_ARCH_SAMD)
+  uint32_t period = (uint32_t)(MOTOR_TIMER_HZ / absSps);
+  if (period < 2)
+  {
+    period = 2;
+  }
+  else if (period > MOTOR_PERIOD_MAX)
+  {
+    period = MOTOR_PERIOD_MAX;
+  }
+  motorTimerApplyPeriod(period);
+#else
+  stepper.setSpeed(currentSps);
+#endif
+  return true;
 }
 
 // Trapezoid: accel to preset max, cruise, decelerate into the target.
@@ -716,6 +847,34 @@ void serviceMotor()
   interrupts();
   const int32_t dist = tgt - pos;
 
+  if (motorExactActive)
+  {
+    if (dist == 0)
+    {
+      motorExactActive = false;
+      targetSpsCmd = 0.0f;
+      currentSps = 0.0f;
+      applyStepRate(0.0f, true);
+      lastRampMs = millis();
+    }
+#if !defined(ARDUINO_ARCH_SAMD)
+    else if (stepper.runSpeed())
+    {
+      noInterrupts();
+      motorPosition += motorDirSign;
+      interrupts();
+    }
+#endif
+    return;
+  }
+
+  // Target reversed while still moving the old way: drop to zero so DIR
+  // flips cleanly instead of coasting away from the target.
+  if (dist != 0 && currentSps != 0.0f && ((dist > 0) != (currentSps > 0.0f)))
+  {
+    currentSps = 0.0f;
+  }
+
   // Continuous Move/Dist: cruise at the current speed preset (no target
   // trapezoid). Target is only kept ahead so the ISR keeps pulsing.
   if (dbgRunDir != 0)
@@ -729,6 +888,7 @@ void serviceMotor()
     targetSpsCmd = 0.0f;
     currentSps = 0.0f;
     applyStepRate(0.0f, true);
+    lastRampMs = millis();
     return;
   }
   else
@@ -881,10 +1041,11 @@ bool startRewardMove(int32_t steps, const __FlashStringHelper *source)
   }
 
   lastCommandSteps = steps;
-  stepper.enable();
-  setMotorTickActive(true);
-  lastRampMs = millis();
-  motorMoveRelative(steps);
+  if (!motorMoveExact(steps, REWARD_SPS))
+  {
+    runStatus = RUN_ERROR;
+    return false;
+  }
   runStatus = RUN_MOVING;
   Serial.print(F("[Run] "));
   Serial.print(source);
@@ -950,9 +1111,19 @@ void pollAuxTrigger()
 void enterRun()
 {
   currentScreen = SCREEN_RUN;
+  dbgClearSerialMotion();
   motorStopHard();
   setMotorTickActive(false);
-  stepper.disable();
+  // Hold the rotor energized for the whole Run session so back-pressure
+  // cannot shift it between rewards (disabled again on Home).
+  if (motorReady)
+  {
+    stepper.enable();
+  }
+  else
+  {
+    stepper.disable();
+  }
   runStatus = RUN_WAITING;
   rxLen = 0;
   auxFireCount = 0;
@@ -1075,14 +1246,12 @@ bool dbgStartRewardDispense()
 
   motorStopHard();
   dbgClearSerialMotion(); // ensures 1/64 for reward volume
-  dbgEnsureMotorLive();
-  motorMoveRelative(steps);
   Serial.print(F("[Dbg] Rwd "));
   Serial.print(rewardUl);
   Serial.print(F(" uL -> "));
   Serial.print(steps);
-  Serial.println(F(" steps (1/64)"));
-  return true;
+  Serial.println(F(" steps (1/64, exact)"));
+  return motorMoveExact(steps, REWARD_SPS);
 }
 
 void dbgRestoreDefaultMicrosteps()
@@ -1091,7 +1260,7 @@ void dbgRestoreDefaultMicrosteps()
   {
     return;
   }
-  if (motorReady && !tmc.configureForStepDir(STEPSCREEN_MOTOR_MICROSTEPS))
+  if (motorReady && !configureDriver(STEPSCREEN_MOTOR_MICROSTEPS))
   {
     Serial.println(F("[Dbg] restore 1/64 microsteps failed"));
   }
@@ -1146,7 +1315,7 @@ bool dbgStartGoToTarget(uint16_t mm, const __FlashStringHelper *source,
   dbgClearSerialMotion();
   if (useGoMicrosteps)
   {
-    if (!tmc.configureForStepDir(DBG_GO_MICROSTEPS))
+    if (!configureDriver(DBG_GO_MICROSTEPS))
     {
       Serial.println(F("[Dbg] 1/32 microsteps failed — abort Go"));
       dbgRestoreDefaultMicrosteps();
@@ -1178,6 +1347,7 @@ void dbgClearSerialMotion()
   dbgDistActive = false;
   dbgDistLoop = false;
   dbgDistDir = 0;
+  dbgPreloadAfterGo = false;
   dbgRestoreDefaultMicrosteps();
 }
 
@@ -1263,11 +1433,20 @@ void dbgServiceSerialMotion()
         dbgAimDistTarget(nextMm);
         return;
       }
+      const bool preload = dbgPreloadAfterGo;
+      dbgPreloadAfterGo = false;
       motorStopHard();
       dbgClearSerialMotion();
       Serial.print(F("[Dbg] Dist done ToF="));
       Serial.print(lastRangeMm);
       Serial.println(F(" mm"));
+      if (preload && PRELOAD_STEPS > 0)
+      {
+        Serial.print(F("[Dbg] preload +"));
+        Serial.print((int32_t)PRELOAD_STEPS);
+        Serial.println(F(" steps"));
+        motorMoveExact((int32_t)PRELOAD_STEPS, REWARD_SPS);
+      }
       return;
     }
     dbgSetContinuous(dbgDistDir);
@@ -1459,12 +1638,11 @@ void handleSerialCommand()
     startRewardMove((int32_t)steps, F("serial"));
   }
 
-  // Move finished: release the motor and report
+  // Move finished: stop pulses but keep the driver energized (holding).
   if (runStatus == RUN_MOVING && !motorIsRunning())
   {
     motorStopHard();
     setMotorTickActive(false);
-    stepper.disable();
     runStatus = RUN_DONE;
     Serial.print(F("done, position "));
     Serial.println(motorCurrentPosition());
@@ -1569,6 +1747,9 @@ void handleAdjust(uint8_t ev, int32_t enc)
   }
   if (ev & STEPSCREEN_EVT_PUSH)
   {
+    // Pressing the EC11 often also clicks a detent; don't let that tick
+    // jog the motor against the move we are about to start.
+    dbgJogLockUntilMs = millis() + DBG_JOG_LOCKOUT_MS;
     if (dbgMotionBusy())
     {
       dbgStopMotion();
@@ -1580,9 +1761,12 @@ void handleAdjust(uint8_t ev, int32_t enc)
     }
     else
     {
-      dbgStartGoToTarget(dbgGoTargetMm(),
-                         dbgGoMode == DBG_GO_PURG ? F("Purg") : F("Retr"),
-                         /*useGoMicrosteps=*/true);
+      const bool retr = (dbgGoMode == DBG_GO_RETR);
+      if (dbgStartGoToTarget(dbgGoTargetMm(), retr ? F("Retr") : F("Purg"),
+                             /*useGoMicrosteps=*/true))
+      {
+        dbgPreloadAfterGo = retr;
+      }
     }
   }
   if (ev & STEPSCREEN_EVT_CONFIRM)
@@ -1591,9 +1775,15 @@ void handleAdjust(uint8_t ev, int32_t enc)
     Serial.print(F("[Dbg] mode "));
     Serial.println(dbgGoModeLabel());
   }
-  if (enc != 0 && motorReady)
+  // Jog is ignored during a push, during the post-push lockout, and while
+  // a Go move (Retr/Purg/Rwd/Dist) runs — press Stop first.
+  const bool jogLocked =
+      (ev & STEPSCREEN_EVT_PUSH) ||
+      (int32_t)(millis() - dbgJogLockUntilMs) < 0 || motorExactActive ||
+      dbgDistActive;
+  if (enc != 0 && motorReady && !jogLocked)
   {
-    // Encoder jog cancels continuous / Dist closed-loop.
+    // Encoder jog cancels continuous Move.
     // Invert knob sense on Dbg only (positive detents → negative steps).
     dbgClearSerialMotion();
     lastEncoderDelta = -enc;
@@ -2066,7 +2256,8 @@ void setup()
   motorConfigured = false;
   if (stepper.beginWithDriver(tmc))
   {
-    motorConfigured = true;
+    // Re-apply with reduced hold current + chopper mode.
+    motorConfigured = configureDriver(STEPSCREEN_MOTOR_MICROSTEPS);
     refreshMotorReady(); // apply uv_cp check after configure
   }
   else
@@ -2097,7 +2288,7 @@ void setup()
   playBootLedDance();
 
   StepScreenSplashConfig splash;
-  splash.title = "Syringe Pump v1.2";
+  splash.title = "Syringe Pump v1.3";
   StepScreenSplash::play(screen.display(), splash, &screen.input());
 
   enterHome();
@@ -2106,9 +2297,16 @@ void setup()
 void loop()
 {
   serviceMotor();
-  pollTof();
-  pollSd();
-  pollMotorReady();
+
+  // During a reward dispense nothing outranks accuracy: skip I2C (ToF,
+  // OLED), SD, and TMC UART polling until the move completes. Buttons,
+  // AUX, and Serial stay live so Stop/Back still work.
+  if (!motorExactActive)
+  {
+    pollTof();
+    pollSd();
+    pollMotorReady();
+  }
 
   const uint8_t ev = nav.pollNavEvents();
   const int32_t enc = nav.consumeEncoderDelta();
@@ -2129,6 +2327,9 @@ void loop()
     break;
   }
 
-  drawScreen();
+  if (!motorExactActive)
+  {
+    drawScreen();
+  }
   updateStatusLeds();
 }

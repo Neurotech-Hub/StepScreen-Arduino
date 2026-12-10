@@ -11,6 +11,15 @@ Four-screen pump UI on Feather M0 Adalogger + StepScreen (OLED, encoder, TMC2209
 
 USB Serial (115200): send a signed microstep count + newline (e.g. `25600`) while on Run. AUX trigger is edge-only (debounced rise); a stuck-HIGH line does not repeat until it returns LOW.
 
+## Reward precision
+
+- Reward moves (Run AUX/serial and Dbg **Rwd**) step at one constant rate (`REWARD_SPS`, default 2000 µsteps/s) with no accel ramp, and stop exactly on the target.
+- While a reward moves, ToF/OLED I2C, SD, and TMC polling are deferred until it finishes; buttons, AUX, and Serial stay live. Retr/Purg/Dist keep ToF in the loop.
+- Driver defaults to StealthChop (`STEPSCREEN_TMC2209_SPREADCYCLE` 0) at `STEPSCREEN_TMC2209_RUN_CURRENT_MA` (default 600 mA) while stepping — quieter for behavior chambers. Set the define to 1 for SpreadCycle if Retr/Purg stall. About 0.5 s after the motor stops (`STEPSCREEN_TMC2209_TPOWERDOWN`), it ramps gradually (`STEPSCREEN_TMC2209_IHOLDDELAY`) to `STEPSCREEN_TMC2209_HOLD_MULT` × run current (default 0.3, ~180 mA) to keep heat down on day-long deployments. The rotor keeps its microstep position; the lead screw carries back-pressure. Raise the multiplier toward 0.5 if the plunger creeps while idle.
+- The driver stays enabled for the whole Run session (disabled on Home).
+- Dbg ignores encoder jog for 150 ms after a push and while a Go move runs.
+- Optional `PRELOAD_STEPS` (default 0) adds a forward take-up move after Retr to remove backlash before rewarding.
+
 ## Config (`/SYRING.CFG`)
 
 Created on first SD mount if missing. Example:
