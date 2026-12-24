@@ -23,9 +23,9 @@ Use one of these:
 
 Open-drain / open-collector sensors will not work: nothing pulls the line up. 5V-only parts such as the A3144 will not work either.
 
-On J7, magnet near is HIGH (`BRIDGE_MAG_ACTIVE_LEVEL`). Homing still treats "magnet near" as the home side. `mag` and the `Initial MAG_SENSOR state` line print the **raw pin**, so `1` now means the magnet is near.
+The installed sensor pulls the pin LOW when the magnet is near (`BRIDGE_MAG_ACTIVE_LEVEL`). The screen shows `Mag ON` when the magnet is near and `Mag OFF` when it is not. Homing treats that LOW as the home side. `mag` and the `Initial MAG_SENSOR state` line print the **raw pin**, so `0` means the magnet is near.
 
-If the hall switch you have is push-pull but active LOW, set `BRIDGE_MAG_ACTIVE_LEVEL` to `LOW` before the includes. `mag` still prints the raw pin.
+If a later sensor drives the pin HIGH at the magnet, set `BRIDGE_MAG_ACTIVE_LEVEL` to `HIGH` before the includes. `mag` still prints the raw pin.
 
 ## Serial protocol (115200)
 
@@ -86,7 +86,7 @@ Override any of these before the `#include` lines.
 | `BRIDGE_ACCEL_FULL_SPS2` | 5000 | Acceleration in full steps/s². |
 | `BRIDGE_CAL_SPEED_FULL_SPS` | 400 | Homing speed. |
 | `BRIDGE_DIR_SIGN` | 1 | Set to `-1` if up and down are swapped. |
-| `BRIDGE_MAG_ACTIVE_LEVEL` | `HIGH` | Pin level that means the magnet is near. |
+| `BRIDGE_MAG_ACTIVE_LEVEL` | `LOW` | Pin level that means the magnet is near. |
 | `BRIDGE_HOLD_AFTER_MOVE` | 0 | Set to `1` to keep the driver energized after a move. |
 | `BRIDGE_LOCAL_CONTROL` | 1 | Set to `0` for status-only. |
 | `STEPSCREEN_TMC2209_RUN_CURRENT_MA` | 600 | Run current. |

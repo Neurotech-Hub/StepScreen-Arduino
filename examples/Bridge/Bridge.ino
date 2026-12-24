@@ -20,7 +20,9 @@
     Pin 3  GND
   Use a 3.3V push-pull hall sensor, or a reed switch between pin 1 and
   pin 2. Open-drain sensors and 5V-only parts (A3144) will not read.
-  Magnet near reads HIGH (BRIDGE_MAG_ACTIVE_LEVEL). `mag` prints the raw pin.
+  Magnet near reads LOW (BRIDGE_MAG_ACTIVE_LEVEL). The screen shows
+  Mag ON when the magnet is near and Mag OFF otherwise. `mag` prints
+  the raw pin.
 
   Homing matches the old routine: if the magnet is already near, move
   up at most 6000 full steps until it is not, then move down at most
@@ -76,10 +78,10 @@
 #define BRIDGE_DIR_SIGN 1
 #endif
 
-// J7 idle is LOW (100k pull-down). Push-pull / reed-to-3.3V is HIGH
-// when the magnet is near.
+// The installed sensor pulls J7 LOW when the magnet is near.
+// Set HIGH if a later sensor drives the pin HIGH at the magnet.
 #ifndef BRIDGE_MAG_ACTIVE_LEVEL
-#define BRIDGE_MAG_ACTIVE_LEVEL HIGH
+#define BRIDGE_MAG_ACTIVE_LEVEL LOW
 #endif
 
 #ifndef BRIDGE_HOLD_AFTER_MOVE
@@ -1611,7 +1613,7 @@ void drawHome(StepScreenDisplay &d) {
   }
   d.setCursor(0, 56);
   d.print("Mag ");
-  d.print(magActive() ? "ON" : "--");
+  d.print(magActive() ? "ON" : "OFF");
   d.print("  ");
   d.println(statusText());
 }
@@ -1657,7 +1659,7 @@ void drawCal(StepScreenDisplay &d) {
 
   d.setCursor(2, 40);
   d.print("Mag ");
-  d.println(magActive() ? "ON" : "--");
+  d.println(magActive() ? "ON" : "OFF");
   d.setCursor(2, 52);
   d.println(motorReady ? statusText() : "No 12V");
 }
@@ -1768,7 +1770,7 @@ void setup() {
   playBridgeSplash();
 
   Serial.println(F("StepScreen Bridge"));
-  Serial.println(F("Magnet sensor on J7 (AUX_IN / A5), active HIGH"));
+  Serial.println(F("Magnet sensor on J7 (AUX_IN / A5), active LOW"));
   printHelp();
   enterHome();
 }
