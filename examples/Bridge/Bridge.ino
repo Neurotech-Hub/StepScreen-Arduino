@@ -8,7 +8,8 @@
 
   Build with BRIDGE_LOCAL_CONTROL 0 for a status-only screen.
 
-  Travel is 0..BRIDGE_TOP_FULL_STEPS (default 32000) full steps.
+  Travel is 0..BRIDGE_TOP_FULL_STEPS (default 19000) full steps.
+  19000 full steps is 100%.
   Positive steps raise the bridge. Position is kept in software and is
   lost at power-off, so `cal` is required before any move. The driver
   is disabled after each move (BRIDGE_HOLD_AFTER_MOVE 1 keeps it
@@ -26,7 +27,7 @@
 
   Homing matches the old routine: if the magnet is already near, move
   up at most 6000 full steps until it is not, then move down at most
-  32000 full steps until it is near again. That edge is position 0.
+  19000 full steps until it is near again. That edge is position 0.
   The sensor is sampled on every step, so the home point is one step
   wide rather than a 200-step chunk. Cal runs slower
   (BRIDGE_CAL_SPEED_FULL_SPS) so the edge is repeatable.
@@ -41,9 +42,8 @@
   pulse train. AccelStepper is used for ~EN only.
 
   Direction: BRIDGE_DIR_SIGN +1 means logical up drives DIR HIGH.
-  Flip it if the bridge moves the wrong way. If full-speed moves lose
-  steps, lower BRIDGE_SPEED_FULL_SPS or set
-  STEPSCREEN_TMC2209_SPREADCYCLE to 1.
+  Flip it if the bridge moves the wrong way. Travel defaults to
+  BRIDGE_SPEED_FULL_SPS 1000. If moves still stall, lower that speed.
 */
 
 #ifndef BRIDGE_MICROSTEPS
@@ -54,19 +54,19 @@
 #endif
 
 #ifndef BRIDGE_TOP_FULL_STEPS
-#define BRIDGE_TOP_FULL_STEPS 32000L
+#define BRIDGE_TOP_FULL_STEPS 19000L
 #endif
 #ifndef BRIDGE_CAL_UP_FULL_STEPS
 #define BRIDGE_CAL_UP_FULL_STEPS 6000L
 #endif
 
-// 800 RPM at 200 full steps/rev = 2667 full steps/s (old MOTOR0_RPM).
+// Travel speed, twice the previous 500 full steps/s.
 #ifndef BRIDGE_SPEED_FULL_SPS
-#define BRIDGE_SPEED_FULL_SPS 2667.0f
+#define BRIDGE_SPEED_FULL_SPS 1000.0f
 #endif
-// Old A4988 profile was 5000 full steps/s^2.
+// Gentle ramp so the bridge eases in and out instead of jumping to speed.
 #ifndef BRIDGE_ACCEL_FULL_SPS2
-#define BRIDGE_ACCEL_FULL_SPS2 5000.0f
+#define BRIDGE_ACCEL_FULL_SPS2 800.0f
 #endif
 // Slower than travel so the magnet edge stops on a repeatable step.
 #ifndef BRIDGE_CAL_SPEED_FULL_SPS
@@ -78,7 +78,7 @@
 #define BRIDGE_DIR_SIGN 1
 #endif
 
-// The installed sensor pulls J7 LOW when the magnet is near.
+// The installed sensor pulls Mag LOW when the magnet is near.
 // Set HIGH if a later sensor drives the pin HIGH at the magnet.
 #ifndef BRIDGE_MAG_ACTIVE_LEVEL
 #define BRIDGE_MAG_ACTIVE_LEVEL LOW
@@ -1001,10 +1001,11 @@ void finishMoveIfSettled() {
     return;
   }
   const MoveKind done = activeMove;
+  const bool fromSerial = serialOwnsMove;
   activeMove = MOVE_NONE;
   serialOwnsMove = false;
   disengageDriver();
-  if (done == MOVE_STEPS || done == MOVE_PERCENT) {
+  if (fromSerial && (done == MOVE_STEPS || done == MOVE_PERCENT)) {
     printComplete();
   }
   pumpQueue();
@@ -1056,7 +1057,7 @@ bool isStopLine(const char *line) {
 void printHelp() {
   Serial.println(F("\n=== StepScreen Bridge ==="));
   Serial.println(F("cal        - Home on the magnet sensor"));
-  Serial.println(F("mag        - Stream J7 level (1 = HIGH)"));
+  Serial.println(F("mag        - Stream Mag level (1 = HIGH)"));
   Serial.println(F("p0-100     - Move to percent of travel"));
   Serial.println(F("steps <n>  - Move by full steps (+ up)"));
   Serial.println(F("stop       - Stop now and drop the queue"));
@@ -1252,6 +1253,34 @@ void adjustTarget(int32_t enc) {
   targetPercent = (int16_t)next;
 }
 
+// Knob on Home: each detent changes the height percent and drives the
+// bridge there. A further turn retargets a move that is already running.
+void driveKnobToTarget() {
+  if (!isCalibrated || !motorReady || serialOwnsMove || seeking()) {
+    return;
+  }
+  if (activeMove != MOVE_NONE && activeMove != MOVE_PERCENT) {
+    return;
+  }
+  const int32_t dest =
+      fullToMicro((BRIDGE_TOP_FULL_STEPS * (int32_t)targetPercent) / 100);
+  noInterrupts();
+  const int32_t tgt = motorTarget;
+  const int32_t pos = motorPosition;
+  interrupts();
+  if (dest == tgt && (activeMove == MOVE_PERCENT || dest == pos)) {
+    return;
+  }
+  if (dest == pos && activeMove == MOVE_NONE) {
+    return;
+  }
+  if (!setDestination(dest, BRIDGE_SPEED_FULL_SPS)) {
+    return;
+  }
+  activeMove = MOVE_PERCENT;
+  serialOwnsMove = false;
+}
+
 void handleHome(uint8_t ev, int32_t enc) {
   const bool moving = motionBusy();
   if (ev & STEPSCREEN_EVT_BACK) {
@@ -1291,8 +1320,11 @@ void handleHome(uint8_t ev, int32_t enc) {
     }
     return;
   }
-  if (!moving) {
+  // Ignore the knob only while a serial move or calibration owns the motor.
+  if (enc != 0 && !serialOwnsMove &&
+      (activeMove == MOVE_NONE || activeMove == MOVE_PERCENT)) {
     adjustTarget(enc);
+    driveKnobToTarget();
   }
 }
 
@@ -1365,6 +1397,18 @@ void handleUi(uint8_t ev, int32_t enc) {
 
 // --- Drawing ---------------------------------------------------------
 
+// Why the red LED is blinking. Missing 12V is reported first, because
+// homing cannot run without the motor supply.
+const char *blinkHint() {
+  if (!motorReady) {
+    return "No 12V";
+  }
+  if (!isCalibrated) {
+    return "Need cal";
+  }
+  return nullptr;
+}
+
 const char *statusText() {
   if (seeking() || activeMove == MOVE_CAL) {
     return "CAL";
@@ -1372,11 +1416,9 @@ const char *statusText() {
   if (activeMove != MOVE_NONE || motorIsRunning()) {
     return "MOVING";
   }
-  if (!motorReady) {
-    return "No 12V";
-  }
-  if (!isCalibrated) {
-    return "NO CAL";
+  const char *hint = blinkHint();
+  if (hint != nullptr) {
+    return hint;
   }
   return "READY";
 }
@@ -1684,8 +1726,13 @@ void drawJog(StepScreenDisplay &d) {
   d.print(livePct);
   d.println("%");
   d.setCursor(0, 56);
-  d.print("Step ");
-  d.println(JOG_FULL_STEPS[jogIndex]);
+  const char *hint = blinkHint();
+  if (hint != nullptr) {
+    d.println(hint);
+  } else {
+    d.print("Step ");
+    d.println(JOG_FULL_STEPS[jogIndex]);
+  }
 }
 
 void drawScreen() {
@@ -1716,7 +1763,7 @@ void updateStatusLeds() {
   const bool moving = motorIsRunning() || seeking();
   digitalWrite(PIN_LED_GREEN, moving ? HIGH : LOW);
   const bool blink = ((millis() / 250) & 1) == 0;
-  digitalWrite(PIN_LED_RED, (!isCalibrated && blink) ? HIGH : LOW);
+  digitalWrite(PIN_LED_RED, (blinkHint() != nullptr && blink) ? HIGH : LOW);
 }
 
 void setup() {
@@ -1747,8 +1794,6 @@ void setup() {
     refreshMotorReady();
   } else {
     motorReady = false;
-    Serial.println(F("TMC2209 UART failed — UI only, no motion."));
-    StepScreenTMC2209::printWiringHelp();
     stepper.begin();
   }
   lastMotorReadyPollMs = millis();
@@ -1769,8 +1814,6 @@ void setup() {
 
   playBridgeSplash();
 
-  Serial.println(F("StepScreen Bridge"));
-  Serial.println(F("Magnet sensor on J7 (AUX_IN / A5), active LOW"));
   printHelp();
   enterHome();
 }

@@ -2,7 +2,7 @@
 
 Height controller for the bridge on a StepScreen board (Feather M0 Adalogger, TMC2209, 128x64 OLED). USB serial is the control that experiment scripts should use. The screen is a local control for the bench, built the same way as SyringePump and Treadmill, and can be compiled out.
 
-Travel is `0..32000` full steps. Positive steps raise the bridge. The position lives in software and is cleared by power-off or a failed home, so run `cal` before the first move. The driver turns off after every move. The lead screw holds the height.
+Travel is `0..19000` full steps. `19000` is 100%. Positive steps raise the bridge. The position lives in software and is cleared by power-off or a failed home, so run `cal` before the first move. The driver turns off after every move. The lead screw holds the height.
 
 ## Magnet sensor
 
@@ -34,7 +34,7 @@ Newline-terminated. Names are case-insensitive. A move does not block the port.
 | Command | Behavior |
 | --- | --- |
 | `cal` | Home on the magnet. Required after power-up. |
-| `p0`..`p100` | Move to that percent of 32000 full steps. |
+| `p0`..`p100` | Move to that percent of 19000 full steps. |
 | `steps <n>` | Move `n` full steps. Positive is up. Replaces the old `0:<steps>` and `1:<steps>` commands. |
 | `mag` | Print `MAG_SENSOR state: 0/1` every 200 ms. The next line exits and is not run. |
 | `stop` | Halt immediately, drop any queued lines, and print the position if still calibrated. |
@@ -42,7 +42,7 @@ Newline-terminated. Names are case-insensitive. A move does not block the port.
 | `pos` | `Current position: N`, or `uncalibrated`. |
 | `help` | Command list. |
 
-`steps` and `p` refuse a target outside `0..32000` with the old warning (`Movement would go below 0` / `exceed top limit`) and do not move. They also refuse to move before `cal`.
+`steps` and `p` refuse a target outside `0..19000` with the old warning (`Movement would go below 0` / `exceed top limit`) and do not move. They also refuse to move before `cal`.
 
 While a move or `cal` is running, further lines except `stop` wait in a 4-deep queue and run after `Movement complete...` or the calibration result. A full queue prints `error: command queue full`.
 
@@ -53,7 +53,7 @@ A serial move switches the screen to Home, shows `USB` in the info bar, and igno
 ## Homing
 
 1. If the magnet is already near, move **up** at most **6000** full steps until it is not. Give up if it never leaves.
-2. Move **down** at most **32000** full steps until the magnet is near again. That step is position 0.
+2. Move **down** at most **19000** full steps until the magnet is near again. That step is position 0.
 
 The sensor is read on every step, not once per 200-step chunk. Homing runs at `BRIDGE_CAL_SPEED_FULL_SPS` (default 400 full steps/s) so the stop point repeats. A failed or aborted home clears calibration, because the bridge has moved and the old coordinate is no longer true.
 
@@ -63,11 +63,11 @@ On boot the plates start flat on the dome, then the dome rises and the plates ro
 
 | Screen | Controls |
 | --- | --- |
-| **Home** | The rig from the side: a line along the bottom, a roller at each end, and two plates resting on the center dome. At 0% the plates are flat and the dome is a small cap on the stem. The picture follows the height percent set with the encoder: as that percent increases the dome rises and each plate rotates up from its roller. Under the picture: target percent, position, magnet, and status (`READY`, `MOVING`, `NO CAL`, `No 12V`, `CAL`). Encoder sets the target percent. **Cal** opens homing, **Jog** opens jog (needs a home and 12V), **Go** moves to the target. **Go** reads **XXX** until the bridge is homed and 12V is present, and **Stop** while a local move is running. |
+| **Home** | The rig from the side: a line along the bottom, a roller at each end, and two plates resting on the center dome. At 0% the plates are flat and the dome is a small cap on the stem. The picture follows the height percent set with the encoder: as that percent increases the dome rises and each plate rotates up from its roller. Under the picture: target percent, position, magnet, and status (`READY`, `MOVING`, `NO CAL`, `No 12V`, `CAL`). The encoder sets the height percent and, after `cal`, drives the bridge to that height. **Cal** opens homing, **Jog** opens jog (needs a home and 12V), **Go** moves to the target. **Go** reads **XXX** until the bridge is homed and 12V is present, and **Stop** while a local move is running. |
 | **Cal** | Phase (`Ready`, `Seek up`, `Seek down`, `Done`, `FAIL`), steps traveled, live magnet. **Go** / **Rtry** starts. **Back** aborts and returns Home. |
 | **Jog** | Each encoder detent moves 10, 100, or 1000 full steps, clamped to the travel. **Sel** cycles the step size (the label shows the size). **Stop** halts. **Back** returns Home. |
 
-The green LED is on while the motor is moving. The red LED blinks until the bridge is homed, including after a failed home.
+The green LED is on while the motor is moving. The red LED blinks when 12V is missing or the bridge still needs `cal`. The screen shows `No 12V` or `Need cal` for whichever condition is active. Missing 12V is shown first.
 
 `USB` in the info bar means a serial command arrived in the last two seconds, or a serial move is still running.
 
@@ -80,10 +80,10 @@ Override any of these before the `#include` lines.
 | Define | Default | Meaning |
 | --- | --- | --- |
 | `BRIDGE_MICROSTEPS` | 8 | TMC2209 microsteps. Serial numbers stay in full steps. |
-| `BRIDGE_TOP_FULL_STEPS` | 32000 | Top of travel. |
+| `BRIDGE_TOP_FULL_STEPS` | 19000 | Top of travel. This height is 100%. |
 | `BRIDGE_CAL_UP_FULL_STEPS` | 6000 | Max upward search when the magnet is already near. |
-| `BRIDGE_SPEED_FULL_SPS` | 2667 | Travel speed. 800 RPM at 200 full steps/rev, same as the old sketch. |
-| `BRIDGE_ACCEL_FULL_SPS2` | 5000 | Acceleration in full steps/s². |
+| `BRIDGE_SPEED_FULL_SPS` | 1000 | Travel speed in full steps/s. |
+| `BRIDGE_ACCEL_FULL_SPS2` | 800 | Acceleration in full steps/s². |
 | `BRIDGE_CAL_SPEED_FULL_SPS` | 400 | Homing speed. |
 | `BRIDGE_DIR_SIGN` | 1 | Set to `-1` if up and down are swapped. |
 | `BRIDGE_MAG_ACTIVE_LEVEL` | `LOW` | Pin level that means the magnet is near. |
@@ -101,6 +101,6 @@ The step timer is 16-bit. At 1/8 microstep, speeds below about 50 full steps/s a
 3. `cal`
 4. `p50`, then `p0`
 5. `stop` during a `p100`
-6. If the motor loses steps at 2667 full steps/s, lower `BRIDGE_SPEED_FULL_SPS`, lower `BRIDGE_MICROSTEPS`, or set `STEPSCREEN_TMC2209_SPREADCYCLE` to `1`.
+6. If the motor still stalls or chatters, lower `BRIDGE_SPEED_FULL_SPS` toward the homing speed, or raise `STEPSCREEN_TMC2209_RUN_CURRENT_MA`. Wiring is unlikely if `cal` runs smoothly.
 
 Board: Adafruit Feather M0 Adalogger (or compatible). Motor UART is D0/D1, STEP is D5, DIR is D6, ~EN is D9.
